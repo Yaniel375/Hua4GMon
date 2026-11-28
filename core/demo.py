@@ -80,6 +80,12 @@ class DemoModem:
         self.reregister_until = 0.0
         self.total_dl = 0
         self.total_ul = 0
+        # Cell Lock в демо: по умолчанию модем его НЕ поддерживает
+        # (как E8372h-153, судя по имеющимся данным). Тесты и скриншоты
+        # могут включить поддержку: GET lock-freq даст 100003 (только
+        # POST, как на H168-383), а POST запишет payload в lock_freq_payload.
+        self.cell_lock_supported = False
+        self.lock_freq_payload: dict[str, Any] | None = None
 
     # ---- модель радиоканала ----
 
@@ -331,9 +337,28 @@ class DemoClient:
 class DemoConnection:
     def __init__(self, client: DemoClient) -> None:
         self._client = client
+        self.timeout: Any = 4.0
 
     def close(self) -> None:
         self._client.closed = True
+
+    def get(self, endpoint: str) -> dict[str, Any]:
+        """Сырые GET, как Session.get: ошибка — исключение с .code."""
+        if endpoint == 'net/lock-freq':
+            if self._client.modem.cell_lock_supported:
+                raise DemoApiError("GET lock-freq is POST-only", 100003)
+            raise DemoApiError("lock-freq not supported", 100002)
+        raise DemoApiError(f"endpoint {endpoint} not supported", 100002)
+
+    def post_set(self, endpoint: str, data: dict | None = None,
+                 **kwargs: Any) -> str:
+        if endpoint == 'net/lock-freq':
+            modem = self._client.modem
+            if not modem.cell_lock_supported:
+                raise DemoApiError("lock-freq not supported", 100002)
+            modem.lock_freq_payload = dict(data or {})
+            return 'OK'
+        raise DemoApiError(f"endpoint {endpoint} not supported", 100002)
 
 
 def demo_factory(modem: DemoModem | None = None) -> Callable[..., tuple[Any, Any]]:

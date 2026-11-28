@@ -28,6 +28,17 @@ from core.band_lock import (
     plan_restore,
     verify,
 )
+from core.cell_lock import (
+    CELLLOCK_ENDPOINT,
+    LOCK_FREQ_ENDPOINT,
+    LOCK_MODE_CELL,
+    LOCK_MODE_UNLOCK,
+    CellLockPlan,
+    CellLockProbeResult,
+    CellLockSettings,
+    build_lock_freq_payload,
+    classify_probe,
+)
 from core.constants import (
     POLL_EVERY,
     RECONNECT_DELAY_INITIAL,
@@ -39,6 +50,7 @@ from core.errors import (
     MobileDataDisabled,
     NetModeUnavailable,
     classify_error,
+    error_code,
     humanize_error,
     is_unsupported_endpoint,
 )
@@ -217,6 +229,11 @@ class RouterSession:
         self.access_modes: list[str] = []
         self.caps_known = False         # net-mode-list прочитан (режимы и бэнды)
         self.original_net_mode: NetModeSettings | None = None
+        # Cell Lock: состояние lock-freq прочитать нельзя (GET даёт
+        # 100003), поэтому ожидаемая сота хранится локально и сверяется
+        # с device/signal (см. core.cell_lock).
+        self.cell_lock_probe: CellLockProbeResult | None = None
+        self.cell_lock_expected: CellLockSettings | None = None
 
     # ---- жизненный цикл ----
 
@@ -503,6 +520,94 @@ class RouterSession:
                 read_back = None
             return verify(plan, read_back, self.supported_bands)
 
+    # ---- блокировка соты (LTE Cell Lock) ----
+
+    @staticmethod
+    def _probe_get(get: Any, endpoint: str) -> dict[str, Any] | BaseException:
+        """Один GET зонда: ответ или исключение, но никогда не бросает."""
+        try:
+            result = get(endpoint)
+        except BaseException as exc:  # noqa: BLE001 — зонд не должен падать
+            return exc
+        return dict(result) if isinstance(result, dict) else {}
+
+    def probe_cell_lock_support(self) -> CellLockProbeResult:
+        """Зонд совместимости Cell Lock (только чтение).
+
+        GET net/lock-freq и GET ntwk/celllock с действующей сессией.
+        100003 на lock-freq — это «только POST», а не «нет сессии»:
+        отличить помогает контрольное чтение device/signal. Результат
+        запоминается в self.cell_lock_probe (и в диагностику).
+
+        Hardware validation required: net/lock-freq на E8372h-153.
+        """
+        with self._lock:
+            client = self._require()
+            get = getattr(self._connection, 'get', None)
+            if not callable(get):
+                result = CellLockProbeResult(
+                    'unknown', None, None,
+                    t("Соединение не даёт сырых GET."))
+                self.cell_lock_probe = result
+                return result
+            lock_freq = self._probe_get(get, LOCK_FREQ_ENDPOINT)
+            celllock = self._probe_get(get, CELLLOCK_ENDPOINT)
+            session_alive = True
+            if (isinstance(lock_freq, BaseException)
+                    and error_code(lock_freq) == 100003):
+                try:
+                    client.device.signal()
+                except Exception:
+                    session_alive = False
+            result = classify_probe(lock_freq, celllock,
+                                    session_alive=session_alive)
+            self.cell_lock_probe = result
+            return result
+
+    def plan_cell_lock(self, settings: CellLockSettings) -> CellLockPlan:
+        """План блокировки соты. Валидация — до любой записи."""
+        settings.validate(self.supported_bands if self.caps_known else ())
+        return CellLockPlan(settings, LOCK_MODE_CELL,
+                            expected=self.cell_lock_expected)
+
+    def apply_cell_lock(self, plan: CellLockPlan) -> bool:
+        """POST net/lock-freq. True — роутер принял команду.
+
+        Подтверждение — не здесь: GET lock-freq не существует, поэтому
+        удержание соты проверяет CellLockTracker по device/signal.
+
+        Hardware validation required: POST net/lock-freq на E8372h-153.
+        """
+        with self._lock:
+            connection = self._connection
+            if connection is None or not callable(
+                    getattr(connection, 'post_set', None)):
+                raise ConnectionError("Нет сессии с роутером")
+            if plan.settings is not None:
+                plan.settings.validate(
+                    self.supported_bands if self.caps_known else ())
+            connection.post_set(
+                LOCK_FREQ_ENDPOINT,
+                build_lock_freq_payload(plan.settings,
+                                      lock_mode=plan.lock_mode))
+            self.cell_lock_expected = (plan.settings
+                                      if plan.lock_mode == LOCK_MODE_CELL
+                                      else None)
+            return True
+
+    def unlock_cell(self) -> bool:
+        """Снять блокировку соты (lock_mode 0)."""
+        with self._lock:
+            connection = self._connection
+            if connection is None or not callable(
+                    getattr(connection, 'post_set', None)):
+                raise ConnectionError("Нет сессии с роутером")
+            connection.post_set(
+                LOCK_FREQ_ENDPOINT,
+                build_lock_freq_payload(None, lock_mode=LOCK_MODE_UNLOCK))
+            self.cell_lock_expected = None
+            return True
+
     # ---- антенна, перезагрузка, связь ----
 
     def read_antenna(self) -> int | None:
@@ -606,6 +711,8 @@ class RouterSession:
             if callable(getattr(self._connection, 'get', None)):
                 calls['device_nbrcellinfo'] = lambda: self._connection.get('device/nbrcellinfo')
                 calls['device_seccellinfo'] = lambda: self._connection.get('device/seccellinfo')
+            if self.cell_lock_probe is not None:
+                dumps['cell_lock_probe'] = self.cell_lock_probe.to_dict()
             for name, fn in calls.items():
                 try:
                     dumps[name] = fn()
