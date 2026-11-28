@@ -32,6 +32,12 @@ class FakeRouterState:
     reboots: int = 0
     logins: int = 0
     logouts: int = 0
+    # Cell Lock: поддельный роутер ведёт себя как H168-383 — GET
+    # lock-freq даёт 100003 (только POST), POST принимает payload.
+    # lock_freq_supported=False — как прошивка без lock-freq (100002).
+    lock_freq_supported: bool = True
+    lock_freq_payload: dict | None = None
+    lock_freq_posts: list[dict] = field(default_factory=list)
     http_errors: dict[tuple[str, str], int] = field(default_factory=dict)
     sessions: set[str] = field(default_factory=set)
     posts: list[tuple[str, dict]] = field(default_factory=list)
@@ -161,6 +167,13 @@ class _Handler(BaseHTTPRequestHandler):
             '/api/dialup/mobile-dataswitch': {'dataswitch': str(st.dataswitch)},
         }.get(path)
         if data is None:
+            if path == '/api/net/lock-freq':
+                # Только POST, как на H168-383 (или 100002 без поддержки).
+                self._send(_error(100003 if st.lock_freq_supported else 100002))
+                return
+            if path == '/api/ntwk/celllock':
+                self._send(_error(100002))
+                return
             self._send(_error(100002))       # month_statistics и прочее
             return
         self._send(_xml(data))
@@ -211,6 +224,12 @@ class _Handler(BaseHTTPRequestHandler):
                 st.sessions.clear()
         elif path == '/api/dialup/mobile-dataswitch':
             st.dataswitch = int(req.get('dataswitch'))
+        elif path == '/api/net/lock-freq':
+            if not st.lock_freq_supported:
+                self._send(_error(100002))
+                return
+            st.lock_freq_payload = dict(req)
+            st.lock_freq_posts.append(dict(req))
         else:
             self._send(_error(100002))
             return

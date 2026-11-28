@@ -132,6 +132,11 @@ from core import (
     t,
     uplink_status,
 )
+from core.cell_lock import (
+    CellLockSettings,
+    CellLockTracker,
+    band_for_earfcn,
+)
 from core.graph import GestureViewport, GraphViewport, comparison_param, radio_label
 from core.scanner import SURVEY_HELP, Survey
 
@@ -2650,6 +2655,45 @@ ScreenManager:
                         FlatButton:
                             text: root.lbl_restore
                             on_release: app.restore_bands()
+                # Cell Lock (LTE): experimental, solo si el router lo
+                # admite (sonda de compatibilidad). Estilo A sólido.
+                SectionCard:
+                    SectionHead:
+                        text: root.lbl_cell_lock
+                    HintLabel:
+                        text: root.hint_cell_lock
+                    AutoLabel:
+                        id: cell_lock_status_lbl
+                        text: root.cell_lock_status
+                        bold: True
+                        color: root.cell_lock_status_color
+                    BoxLayout:
+                        id: cell_lock_cells
+                        orientation: 'vertical'
+                        size_hint_y: None
+                        height: self.minimum_height
+                        spacing: dp(6)
+                    FlatButton:
+                        text: root.lbl_probe_cell_lock
+                        size_hint_y: None
+                        height: dp(48)
+                        on_release: app.probe_cell_lock()
+                    PrimaryButton:
+                        id: lock_cell_btn
+                        text: root.lbl_lock_cell
+                        on_release: app.apply_cell_lock()
+                    BoxLayout:
+                        size_hint_y: None
+                        height: dp(48)
+                        spacing: dp(8)
+                        FlatButton:
+                            id: unlock_cell_btn
+                            text: root.lbl_unlock_cell
+                            on_release: app.unlock_cell()
+                        FlatButton:
+                            id: restore_cell_btn
+                            text: root.lbl_restore_cell
+                            on_release: app.restore_cell_lock()
                 SectionCard:
                     SectionHead:
                         text: root.lbl_antenna
@@ -2891,6 +2935,14 @@ class ToolsScreen(TopScrollScreen):
     lbl_apply_bands = StringProperty("")
     lbl_reset_auto = StringProperty("")
     lbl_restore = StringProperty("")
+    lbl_cell_lock = StringProperty("")
+    hint_cell_lock = StringProperty("")
+    cell_lock_status = StringProperty("")
+    cell_lock_status_color = ListProperty(hex_to_rgba(STATUS_HEX['nodata']))
+    lbl_probe_cell_lock = StringProperty("")
+    lbl_lock_cell = StringProperty("")
+    lbl_unlock_cell = StringProperty("")
+    lbl_restore_cell = StringProperty("")
     lbl_antenna = StringProperty("")
     lbl_apply_antenna = StringProperty("")
     antenna_text = StringProperty("")
@@ -2930,6 +2982,19 @@ class ToolsScreen(TopScrollScreen):
         self.lbl_apply_bands = t("Применить Band Lock")
         self.lbl_reset_auto = t("Все (AUTO)")
         self.lbl_restore = t("↩ Как было")
+        self.lbl_cell_lock = t("Блокировка соты (LTE)")
+        self.hint_cell_lock = t(
+            "Экспериментальная функция: проверена только на H168-383, на этой модели — нет. "
+            "Сначала проверьте совместимость: без неё кнопки недоступны. "
+            "Блокировка фиксирует обслуживающую соту (бэнд + EARFCN + PCI) — "
+            "только соты из списка, ничего не вводится вручную.")
+        self.cell_lock_status_color = hex_to_rgba(STATUS_HEX['nodata'])
+        self.lbl_probe_cell_lock = t("Проверить совместимость")
+        self.lbl_lock_cell = t("Заблокировать соту")
+        self.lbl_unlock_cell = t("Снять блокировку")
+        self.lbl_restore_cell = t("Восстановить")
+        # Estado de la sonda (si existe) se re-deriva, no se resetea.
+        App.get_running_app()._refresh_cell_lock_ui()
         self.lbl_antenna = t("Переключение антенн")
         self.lbl_apply_antenna = t("Применить")
         self.antenna_values = [t(k) for k in ANTENNA_MODES]
@@ -3005,6 +3070,12 @@ class Hua4GMonApp(App):
         # no leído (entonces Aplicar queda como antes, activo).
         self._applied_bands: frozenset[int] | None = None
         self._applied_antenna: str | None = None
+        # Cell Lock (LTE): sonda, tracker de удержание, выбранная сота.
+        # None = ещё не проверялось / нет блокировки.
+        self._cell_lock_probe: Any = None
+        self._cell_lock_tracker: CellLockTracker | None = None
+        self._cell_lock_selected: CellLockSettings | None = None
+        self._cell_lock_cells_sig: Any = None
         self._busy = False
         self._discovering = False       # идёт автопоиск роутера
         self._wl_running = False        # идёт проверка белых списков
@@ -3177,6 +3248,11 @@ class Hua4GMonApp(App):
         tools.antenna_text = t("Не прочитано")
         tools.antenna_selected = ""
         self._set_lock_state('unread')
+        self._cell_lock_probe = None
+        self._cell_lock_tracker = None
+        self._cell_lock_selected = None
+        self._cell_lock_cells_sig = None
+        self._refresh_cell_lock_ui()
         tools.net_msg = tools.wl_verdict = tools.wl_detail = ""
         self._wl_running = False
         monitor = self.sm.get_screen('monitor')
@@ -3216,6 +3292,9 @@ class Hua4GMonApp(App):
         self.worker = None
         self.session = None
         self.demo_modem = None
+        self._cell_lock_tracker = None
+        self._cell_lock_probe = None
+        self._cell_lock_selected = None
         self.link = 'offline'
         self._wl_token = None
         self._wl_running = False
@@ -3329,6 +3408,8 @@ class Hua4GMonApp(App):
         if any(b not in self._band_list for b in snap.bands) and self.session is not None:
             self._band_list = lockable_bands(self.session.supported_bands,
                                              self.state.observed_bands)
+        self.build_cell_lock_cells()
+        self._observe_cell_lock(snap)
         self._render(snap)
 
     def _tick(self, _dt: float) -> None:
@@ -4304,6 +4385,257 @@ class Hua4GMonApp(App):
                          lambda ok: self._after_write(ok, t(
                              "Восстановлены настройки, прочитанные при подключении.")),
                          t("Восстанавливаю настройки…"))
+
+    # ---- блокировка соты (LTE Cell Lock) ----
+
+    def _cell_lock_candidates(self) -> list[CellLockSettings]:
+        """Соты, которые модем уже показывал: обслуживающая, из сессии
+        и из сканера. Ручной ввод невозможен — только этот список."""
+        seen: dict[tuple[int, int, int], CellLockSettings] = {}
+        serving = CellLockSettings.from_snapshot(self.state.last)
+        if serving is not None:
+            seen[(serving.band, serving.earfcn, serving.pci)] = serving
+        for stats in self.state.cells.values():
+            key = stats.key
+            if key.nr or key.earfcn is None or key.pci is None:
+                continue
+            band = band_for_earfcn(key.earfcn)
+            if band is None:
+                continue
+            item = CellLockSettings(band, key.earfcn, key.pci)
+            seen.setdefault((item.band, item.earfcn, item.pci), item)
+        for obs in self.survey.rows.values():
+            item = CellLockSettings.from_snapshot(obs.snap)
+            if item is not None:
+                seen.setdefault((item.band, item.earfcn, item.pci), item)
+        ordered = sorted(seen.values(),
+                         key=lambda s: (s.band, s.earfcn, s.pci))
+        if serving is not None:
+            ordered.sort(key=lambda s: 0 if s == serving else 1)
+        return ordered
+
+    def build_cell_lock_cells(self) -> None:
+        """Строки выбора соты (SegButton, группа 'celllock')."""
+        from kivy.factory import Factory
+        tools = self._tools()
+        box = tools.ids.get('cell_lock_cells')
+        if box is None:
+            return
+        candidates = self._cell_lock_candidates()
+        serving = CellLockSettings.from_snapshot(self.state.last)
+        sig = (tuple(candidates), serving, self._cell_lock_selected)
+        if sig == self._cell_lock_cells_sig:
+            return
+        self._cell_lock_cells_sig = sig
+        box.clear_widgets()
+        if not candidates:
+            box.add_widget(Factory.HintLabel(text=t(
+                "Нет наблюдаемых сот: подключитесь и подождите опроса.")))
+            return
+        for item in candidates:
+            text = item.label()
+            if serving is not None and item == serving:
+                text = "• " + text
+            btn = Factory.SegButton(text=text, group='celllock',
+                                    font_size=sp(FONT['hint']),
+                                    size_hint_y=None, height=dp(42))
+            # param es StringProperty — la celda va en la lambda, no ahí.
+            btn.bind(on_release=lambda _b, it=item: self._select_cell_lock(it))
+            if item == self._cell_lock_selected:
+                btn.state = 'down'
+            box.add_widget(btn)
+
+    def _select_cell_lock(self, item: CellLockSettings) -> None:
+        self._cell_lock_selected = item
+        self._refresh_cell_lock_ui()
+
+    def _refresh_cell_lock_ui(self) -> None:
+        tools = self._tools()
+        probe = self._cell_lock_probe
+        expected = (self.session.cell_lock_expected
+                    if self.session is not None else None)
+        if probe is None:
+            tools.cell_lock_status = t("Совместимость не проверена")
+            tools.cell_lock_status_color = hex_to_rgba(STATUS_HEX['nodata'])
+            compatible = False
+        elif not probe.compatible:
+            if probe.verdict == 'unsupported':
+                tools.cell_lock_status = t(
+                    "Не совместимо: роутер не поддерживает блокировку соты")
+                tools.cell_lock_status_color = hex_to_rgba(STATUS_HEX['error'])
+            else:
+                tools.cell_lock_status = t(
+                    "Совместимость неизвестна: {err}").format(
+                    err=probe.error or t("Зонд не выполнен."))
+                tools.cell_lock_status_color = hex_to_rgba(STATUS_HEX['warn'])
+            compatible = False
+        elif expected is not None:
+            tools.cell_lock_status = t("Блокировка активна: {cell}").format(
+                cell=expected.label())
+            tools.cell_lock_status_color = hex_to_rgba(STATUS_HEX['good'])
+            compatible = True
+        else:
+            tools.cell_lock_status = t(
+                "Совместимо: роутер поддерживает блокировку соты")
+            tools.cell_lock_status_color = hex_to_rgba(STATUS_HEX['good'])
+            compatible = True
+        ids = tools.ids
+        btn = ids.get('lock_cell_btn')
+        if btn is not None:
+            already = (expected is not None
+                       and self._cell_lock_selected == expected)
+            btn.disabled = (not compatible or self._cell_lock_selected is None
+                            or already)
+        for name in ('unlock_cell_btn', 'restore_cell_btn'):
+            btn = ids.get(name)
+            if btn is not None:
+                btn.disabled = not compatible
+        self.build_cell_lock_cells()
+
+    def _clear_cell_lock_state(self) -> None:
+        self._cell_lock_tracker = None
+        self._refresh_cell_lock_ui()
+
+    def probe_cell_lock(self) -> None:
+        session = self.session
+        if session is None or self.link != 'online':
+            self._net_msg(t("Сначала подключитесь к роутеру."),
+                          STATUS_HEX['error'])
+            return
+
+        def done(result: Any) -> None:
+            if session is not self.session:
+                return
+            self._cell_lock_probe = result
+            self._refresh_cell_lock_ui()
+            if result.compatible:
+                self._net_msg(t(
+                    "Совместимо: роутер поддерживает блокировку соты"),
+                    STATUS_HEX['good'])
+            elif result.verdict == 'unsupported':
+                self._net_msg(t(
+                    "Не совместимо: роутер не поддерживает блокировку соты"),
+                    STATUS_HEX['error'])
+            else:
+                self._net_msg(t("Совместимость неизвестна: {err}").format(
+                    err=result.error or t("Зонд не выполнен.")),
+                    STATUS_HEX['warn'])
+        self._net_action(lambda: session.probe_cell_lock_support(), done,
+                         t("Проверка совместимости…"))
+
+    def apply_cell_lock(self) -> None:
+        session = self.session
+        selected = self._cell_lock_selected
+        if session is None or self.link != 'online':
+            self._net_msg(t("Сначала подключитесь к роутеру."),
+                          STATUS_HEX['error'])
+            return
+        if self._cell_lock_probe is None or not self._cell_lock_probe.compatible:
+            self._net_msg(t("Сначала проверьте совместимость."),
+                          STATUS_HEX['error'])
+            return
+        if selected is None:
+            self._net_msg(t("Выберите соту из списка."), STATUS_HEX['error'])
+            return
+        try:
+            plan = session.plan_cell_lock(selected)
+        except ValueError as exc:
+            self._net_msg(t(str(exc)), STATUS_HEX['error'])
+            return
+        lines = [t("Зафиксировать соту {cell}?").format(cell=selected.label()),
+                 t("Связь временно пропадёт, модем перерегистрируется. "
+                   "После перезагрузки роутера блокировка может пропасть.")]
+
+        def apply() -> None:
+            def done(ok: bool) -> None:
+                if self.session is not session:
+                    return
+                self._cell_lock_tracker = CellLockTracker(selected)
+                self._net_msg(t("Блокировка соты применена: {cell}.").format(
+                    cell=selected.label()), STATUS_HEX['good'])
+                self._refresh_cell_lock_ui()
+            self._net_action(lambda: session.apply_cell_lock(plan), done,
+                             t("Применяю блокировку соты…"))
+        self.confirm(t("Подтверждение"), "\n\n".join(lines),
+                     t("Заблокировать соту"), apply)
+
+    def unlock_cell(self) -> None:
+        session = self.session
+        if session is None or self.link != 'online':
+            self._net_msg(t("Сначала подключитесь к роутеру."),
+                          STATUS_HEX['error'])
+            return
+        if self._cell_lock_probe is None or not self._cell_lock_probe.compatible:
+            self._net_msg(t("Сначала проверьте совместимость."),
+                          STATUS_HEX['error'])
+            return
+
+        def apply() -> None:
+            def done(ok: bool) -> None:
+                if self.session is not session:
+                    return
+                self._clear_cell_lock_state()
+                self._net_msg(t("Блокировка соты снята."), STATUS_HEX['good'])
+            self._net_action(lambda: session.unlock_cell(), done,
+                             t("Снимаю блокировку соты…"))
+        self.confirm(t("Подтверждение"), t("Снять блокировку соты?"),
+                     t("Снять блокировку"), apply)
+
+    def restore_cell_lock(self) -> None:
+        """Полное снятие: lock_mode 0, затем все бэнды (AUTO) — как
+        buildUnlockAllLocksXml + net-mode ALL у cpe-dash."""
+        session = self.session
+        if session is None or self.link != 'online':
+            self._net_msg(t("Сначала подключитесь к роутеру."),
+                          STATUS_HEX['error'])
+            return
+        if self._cell_lock_probe is None or not self._cell_lock_probe.compatible:
+            self._net_msg(t("Сначала проверьте совместимость."),
+                          STATUS_HEX['error'])
+            return
+
+        def apply() -> None:
+            def work() -> bool:
+                session.unlock_cell()
+                return session.apply_plan(session.plan_all_bands())
+
+            def done(ok: bool) -> None:
+                if self.session is not session:
+                    return
+                self._clear_cell_lock_state()
+                self._net_msg(t("Блокировка соты снята."), STATUS_HEX['good'])
+                self.load_router_config()
+            self._net_action(work, done, t("Снимаю блокировку соты…"))
+        self.confirm(t("Подтверждение"),
+                     t("Снять блокировку соты?") + "\n\n" + t(
+                         "Бэнды вернутся в AUTO."),
+                     t("Снять блокировку"), apply)
+
+    def _observe_cell_lock(self, snap: Snapshot) -> None:
+        tracker = self._cell_lock_tracker
+        if tracker is None:
+            return
+        event = tracker.observe(snap, time.monotonic())
+        if event == 'confirmed':
+            self._net_msg(t(
+                "Блокировка подтверждена: модем держится на соте {cell}."
+                ).format(cell=tracker.settings.label()), STATUS_HEX['good'])
+            self._refresh_cell_lock_ui()
+        elif event == 'drift':
+            self._net_msg(t(
+                "Модем ушёл с заблокированной соты — блокировка не держится."),
+                STATUS_HEX['warn'])
+            self._refresh_cell_lock_ui()
+        elif event == 'wan_lost':
+            session = self.session
+            self._cell_lock_tracker = None
+            self._refresh_cell_lock_ui()
+            if session is not None:
+                self._run_bg(session.unlock_cell,
+                             lambda _ok: None, lambda _exc: None)
+            self._net_msg(t(
+                "Связь пропала — блокировка снята автоматически."),
+                STATUS_HEX['error'])
 
     def _after_write(self, verified: bool, success_text: str) -> None:
         if verified:

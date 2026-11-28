@@ -20,6 +20,7 @@ pytest.importorskip("kivy")
 import core  # noqa: E402
 import core.demo as demo_mod  # noqa: E402
 import core.router as router_mod  # noqa: E402
+from core.cell_lock import CellLockSettings  # noqa: E402
 
 
 @pytest.fixture(scope="module")
@@ -1137,9 +1138,18 @@ def test_spinners_and_survey_text_use_theme(app):
     graph_segs = [w for w in app.sm.get_screen('monitor').walk()
                   if isinstance(w, Factory.SegButton)]
     assert {s.param for s in graph_segs} >= {'sinr', 'rsrp', 'rsrq', 'rssi'}
-    ant_segs = [w for w in app.sm.get_screen('tools').walk()
+    # Los segmentos se construyen al entrar en Red: forzarlos aquí para
+    # no depender de que otro test haya visitado la pantalla antes.
+    app._tools().refresh_texts()
+    # walk() sin restrict recorre todo el árbol hacia adelante: hay que
+    # restringir al subárbol de cada caja.
+    ant_segs = [w for w in app._tools().ids.antenna_seg.walk(restrict=True)
                 if isinstance(w, Factory.SegButton)]
     assert ant_segs and all(s.group == 'antenna' for s in ant_segs)
+    # Cell Lock usa su propio grupo: no debe mezclarse con la antena.
+    cell_segs = [w for w in app._tools().ids.cell_lock_cells.walk(restrict=True)
+                 if isinstance(w, Factory.SegButton)]
+    assert all(s.group == 'celllock' for s in cell_segs)
     app.open_survey()
     assert pump(lambda: any(isinstance(w, Popup) for w in Window.children))
     popup = next(w for w in Window.children if isinstance(w, Popup))
@@ -1275,3 +1285,65 @@ def test_android_entry_point_as_main_py(tmp_path):
     out = _text(proc.stdout) + _text(proc.stderr)
     pytest.fail(f"main.py завершился сам (код {proc.returncode}), "
                 f"а должен был жить до таймаута:\n{out[-4000:]}")
+
+
+# ---- LTE Cell Lock ----
+
+def test_cell_lock_probe_unsupported_in_demo(app):
+    """Демо без поддержки: зонд 'unsupported', кнопки блокировки недоступны."""
+    ensure_online(app)
+    app.demo_modem.cell_lock_supported = False
+    app.go('tools')
+    app.probe_cell_lock()
+    assert pump(lambda: app._cell_lock_probe is not None)
+    assert app._cell_lock_probe.verdict == 'unsupported'
+    tools = app._tools()
+    assert tools.ids.lock_cell_btn.disabled
+    assert tools.ids.unlock_cell_btn.disabled
+    assert tools.ids.restore_cell_btn.disabled
+    assert "не поддерживает" in tools.cell_lock_status
+
+
+def test_cell_lock_full_flow_supported_demo(app):
+    """Демо с поддержкой: sonda post_only → bloquear → confirmado → quitar."""
+    ensure_online(app)
+    modem = app.demo_modem
+    modem.cell_lock_supported = True
+    # Reloj fijo: la celda servidora no rota y el tracker confirma.
+    # Y reseteo de los temporizadores: una escritura net-mode anterior
+    # deja reregister_until en tiempo real, y con el reloj en 0 el
+    # módem simulado no serviría celda nunca.
+    modem._clock = lambda: 1000.0
+    modem._t0 = 1000.0
+    modem.reregister_until = 0.0
+    modem.offline_until = 0.0
+    try:
+        app.go('tools')
+        app.probe_cell_lock()
+        assert pump(lambda: app._cell_lock_probe is not None)
+        assert app._cell_lock_probe.verdict == 'post_only'
+        tools = app._tools()
+        assert not tools.ids.unlock_cell_btn.disabled
+        # Esperar a la servidora estable (B3, EARFCN 1300, ángulo 0).
+        assert pump(lambda: app.state.last is not None
+                    and app.state.last.earfcn == 1300, timeout=10)
+        serving = CellLockSettings.from_snapshot(app.state.last)
+        assert serving is not None
+        app._select_cell_lock(serving)
+        assert not tools.ids.lock_cell_btn.disabled
+        app.apply_cell_lock()
+        assert pump(lambda: app.session.cell_lock_expected == serving,
+                    timeout=10)
+        assert modem.lock_freq_payload['lte_info']['lock_mode'] == '2'
+        assert pump(lambda: app._cell_lock_tracker is not None
+                    and app._cell_lock_tracker.confirmed, timeout=10)
+        assert "подтверждена" in tools.net_msg
+        app.unlock_cell()
+        assert pump(lambda: app.session.cell_lock_expected is None,
+                    timeout=10)
+        assert modem.lock_freq_payload['lte_info']['lock_mode'] == '0'
+        assert app._cell_lock_tracker is None
+    finally:
+        modem.cell_lock_supported = False
+        modem._clock = time.monotonic
+        modem._t0 = time.monotonic()
